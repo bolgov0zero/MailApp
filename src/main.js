@@ -368,6 +368,8 @@ function handleLinks(wc, isPopup) {
 function buildAutoLoginScript(login, password) {
   return `
     (function() {
+      if (window.__mailapp_autologin__) return;
+      window.__mailapp_autologin__ = true;
       const LOGIN = ${JSON.stringify(login)};
       const PASS  = ${JSON.stringify(password)};
       let state = 'idle';
@@ -379,19 +381,48 @@ function buildAutoLoginScript(login, password) {
         el.dispatchEvent(new Event('change', { bubbles: true }));
       }
 
+      // Шаги пишем в nav.log (без логина и пароля).
+      const log = (msg) => console.log('[mailapp-autologin] ' + msg);
+
+      // Ждём, пока кнопка станет активной, и только тогда нажимаем.
+      function clickWhenReady(find, onFail, tries = 20) {
+        const btn = find();
+        if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+          log('click submit');
+          btn.click();
+          return;
+        }
+        if (tries <= 0) { log(btn ? 'submit stays disabled' : 'submit not found'); if (onFail) onFail(); return; }
+        setTimeout(() => clickWhenReady(find, onFail, tries - 1), 500);
+      }
+
+      function findLoginButton() {
+        const btns = Array.from(document.querySelectorAll('button[type=submit]'));
+        return btns.find(b => /войти/i.test(b.textContent)) || btns[btns.length - 1];
+      }
+
+      let ticks = 0;
       function tick() {
         if (state === 'done') return;
+        if (++ticks > 60) { log('gave up, state=' + state); return; }
 
         const passInput = document.querySelector('input[name="password"], input[type="password"]');
         if (passInput && !passInput.dataset.mafilled) {
+          log('password field found');
           setVal(passInput, PASS);
           passInput.dataset.mafilled = '1';
           state = 'done';
+          setTimeout(() => clickWhenReady(findLoginButton), 400);
+          // Если форма не отреагировала, повторяем один раз (не больше,
+          // чтобы неверный пароль не отправлялся снова и снова).
           setTimeout(() => {
-            const btns = Array.from(document.querySelectorAll('button[type=submit]'));
-            const loginBtn = btns.find(b => /войти/i.test(b.textContent)) || btns[btns.length - 1];
-            if (loginBtn) loginBtn.click();
-          }, 400);
+            const el = document.querySelector('input[type="password"]');
+            if (!el || !el.offsetWidth) return;
+            log('still on password form, retry once');
+            setVal(el, '');
+            setVal(el, PASS);
+            setTimeout(() => clickWhenReady(findLoginButton), 400);
+          }, 6000);
           return;
         }
 
@@ -406,11 +437,10 @@ function buildAutoLoginScript(login, password) {
             setVal(emailInput, userPart);
             emailInput.dataset.mafilled = '1';
             state = 'waiting_pass';
-            setTimeout(() => {
-              const btn = document.querySelector('button[type=submit]');
-              if (btn) btn.click();
-              else state = 'idle';
-            }, 400);
+            log('login field found');
+            setTimeout(() => clickWhenReady(
+              () => document.querySelector('button[type=submit]'),
+              () => { state = 'idle'; }), 400);
           }
 
           const allBtns = Array.from(document.querySelectorAll('button, a'));
@@ -545,6 +575,11 @@ function createMainWindow() {
   mainWindow.on('maximize',   saveWindowBounds);
   mainWindow.on('unmaximize', saveWindowBounds);
   mainWindow.on('restore', () => mainWindow.webContents.invalidate());
+
+  mainWindow.webContents.on('console-message', (e) => {
+    const msg = String(e.message || '');
+    if (msg.startsWith('[mailapp-autologin]')) navLog('AUTOLOGIN', msg.slice(20));
+  });
 
   mainWindow.loadURL(pendingMailto ? portal.composeUrl(pendingMailto) : portal.START_URL);
   pendingMailto = null;
@@ -691,6 +726,12 @@ function createMainWindow() {
               </div>
             \`;
             document.documentElement.appendChild(ov);
+            // Вход не прошёл — убираем заставку, чтобы войти вручную.
+            setTimeout(() => {
+              if (!ov.isConnected) return;
+              console.log('[mailapp-autologin] timeout, overlay removed');
+              ov.remove();
+            }, 20000);
             let d = 0;
             setInterval(() => { const el = document.getElementById('__mailapp_dots__'); if (el) el.textContent = '.'.repeat((d++ % 3) + 1); }, 500);
           })();
