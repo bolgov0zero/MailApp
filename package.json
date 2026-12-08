@@ -1,6 +1,6 @@
 {
   "name": "mailapp",
-  "version": "1.7.55",
+  "version": "1.7.56",
   "description": "Mail.ru desktop client",
   "main": "src/main.js",
   "scripts": {
