@@ -67,11 +67,17 @@ function isAuthDownload(url) {
   return !!u && AUTH_DOWNLOAD_HOSTS.includes(u.hostname);
 }
 
+// Страница портала (а не вложение), которую сервер отдал как «скачивание»:
+// например https://e.mail.ru/inbox?...&wssa_auth_type=token → файл «inbox».
+function isPageDownload(url) {
+  return isMailUrl(url) && /^\/(mail\/?)?((inbox|messages\/inbox)\/?)?$/.test(new URL(url).pathname);
+}
+
 function composeUrl(mailto) {
   return `${START_URL}/compose/?mailto=${encodeURIComponent(mailto)}`;
 }
 
 module.exports = {
   START_URL, LOGOUT_URL_PATTERNS, COOKIE_DOMAINS,
-  isTrustedUrl, isMailUrl, isLoginUrl, isStuckCandidate, isAuthDownload, composeUrl,
+  isTrustedUrl, isMailUrl, isLoginUrl, isStuckCandidate, isAuthDownload, isPageDownload, composeUrl,
 };

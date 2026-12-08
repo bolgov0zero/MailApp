@@ -552,6 +552,7 @@ function createMainWindow() {
 
   // Task 1: cancel "download" files with no extension (technical redirects, not real attachments)
   // Task 2: after real download completes, offer to open the file
+  let bogusReloads = [];
   mainWindow.webContents.session.on('will-download', (event, item) => {
     const name = item.getFilename() || '';
     const dlUrl = item.getURL() || '';
@@ -559,8 +560,13 @@ function createMainWindow() {
     // Auth/login redirect responses sometimes arrive as a "download" (octet-stream),
     // producing a bogus save dialog titled e.g. "https://o2.mail.ru/login".
     // Never treat auth endpoints as downloads — cancel and restart the mail load.
-    if (portal.isAuthDownload(dlUrl)) {
+    if (portal.isAuthDownload(dlUrl) || portal.isPageDownload(dlUrl)) {
       event.preventDefault();
+      navLog('BOGUS-DOWNLOAD', dlUrl.split('?')[0]);
+      // Не больше 3 перезагрузок в минуту, чтобы не зациклиться.
+      bogusReloads = bogusReloads.filter(t => Date.now() - t < 60000);
+      if (bogusReloads.length >= 3) return;
+      bogusReloads.push(Date.now());
       setTimeout(() => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(portal.START_URL);
       }, 300);
