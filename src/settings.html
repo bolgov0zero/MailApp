@@ -859,15 +859,17 @@
     const btnD = document.getElementById('btnSrvDisconnect');
     const codeInput = document.getElementById('srvCode');
     if (st && st.connected) {
-      dot.style.background = '#3bbf6a';
-      txt.textContent = st.url ? ('Подключён: ' + st.url) : 'Подключён к серверу';
+      // Недоступность сервера видна только здесь: цветом точки и подписью.
+      dot.style.background = st.lastError ? '#e53935' : '#3bbf6a';
+      txt.textContent = st.lastError
+        ? ('Нет связи с сервером' + (st.url ? ': ' + st.url : ''))
+        : (st.url ? ('Подключён: ' + st.url) : 'Подключён к серверу');
       btnC.textContent = 'Переподключить';
       btnD.style.display = '';
       codeInput.placeholder = 'Введите новый код, чтобы сменить сервер';
       const parts = [];
       if (st.profile) parts.push('Профиль: ' + st.profile);
       if (st.version) parts.push('Версия: ' + st.version);
-      if (st.lastError) parts.push('⚠ ' + st.lastError);
       info.textContent = parts.join('  ·  ');
     } else {
       dot.style.background = '#cfcfe0';
@@ -878,6 +880,7 @@
     }
   }
   api.serverStatus().then(renderServer);
+  setInterval(() => api.serverStatus().then(renderServer), 5000);
   document.getElementById('btnSrvConnect').addEventListener('click', async () => {
     const btn = document.getElementById('btnSrvConnect');
     const code = document.getElementById('srvCode').value.trim();

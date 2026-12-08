@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, Notification, nativeImage, safeStorage, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, Notification, nativeImage, safeStorage, Menu, Tray } = require('electron');
 const crypto = require('crypto');
 const { autoUpdater } = require('electron-updater');
 const AutoLaunch = require('auto-launch');
@@ -7,6 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const zlib = require('zlib');
 const serverLink = require('./server-link');
+const portal = require('./portal');
 
 // Global settings — system-wide on Windows (all users), user-local elsewhere
 const GLOBAL_SETTINGS_PATH = process.platform === 'win32'
@@ -32,6 +33,14 @@ const autoLauncher = new AutoLaunch({ name: 'MailApp' });
 
 let mainWindow;
 let settingsWindow;
+let tray;
+let isQuitting = false;
+let pendingMailto = null;
+let lastUnread = null;          // null — ещё не знаем, уведомлять не о чем
+const downloadedFiles = new Set();
+const ICON_PATH = path.join(__dirname, '..', 'assets', 'icon.ico');
+// Скачанные программы и скрипты не запускаем из приложения, а показываем в папке.
+const RISKY_EXT = /\.(exe|msi|msix|bat|cmd|com|scr|pif|ps1|vbs|vbe|js|jse|wsf|wsh|hta|lnk|reg|jar|cpl|msc|url|appref-ms)$/i;
 
 // --- Settings helpers ---
 
@@ -259,11 +268,99 @@ function makeBadgeIcon(count) {
 
 function setUnreadBadge(count) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (lastUnread !== null && count > lastUnread && !mainWindow.isFocused()) {
+    notifyNewMail(count - lastUnread, count);
+  }
+  lastUnread = count;
   if (count > 0) {
     mainWindow.setOverlayIcon(makeBadgeIcon(count), `${count} непрочитанных`);
   } else {
     mainWindow.setOverlayIcon(null, '');
   }
+}
+
+function notifyNewMail(added, total) {
+  if (!Notification.isSupported()) return;
+  const n = new Notification({
+    title: added === 1 ? 'Новое письмо' : `Новых писем: ${added}`,
+    body: `Непрочитанных: ${total}`,
+    icon: path.join(__dirname, '..', 'assets', 'icon.png'),
+  });
+  n.on('click', showMainWindow);
+  n.show();
+}
+
+// --- Window, tray, links ---
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) { createMainWindow(); return; }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function createTray() {
+  tray = new Tray(process.platform === 'win32'
+    ? ICON_PATH
+    : nativeImage.createFromPath(path.join(__dirname, '..', 'assets', 'icon.png')).resize({ width: 18, height: 18 }));
+  tray.setToolTip('MailApp');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Открыть', click: showMainWindow },
+    { label: 'Настройки', click: () => openSettings() },
+    { type: 'separator' },
+    { label: 'Выход', click: () => { isQuitting = true; app.quit(); } },
+  ]));
+  tray.on('click', showMainWindow);
+}
+
+function findMailto(argv) {
+  return argv.find(a => /^mailto:/i.test(a)) || null;
+}
+
+function openMailto(url) {
+  showMainWindow();
+  mainWindow.loadURL(portal.composeUrl(url));
+}
+
+function openInBrowser(url) {
+  if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
+}
+
+// Ссылки из писем — в браузер по умолчанию, страницы портала — в приложении.
+function handleLinks(wc, isPopup) {
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^mailto:/i.test(url)) { openMailto(url); return { action: 'deny' }; }
+    // Со страницы входа разрешаем всё: там вход через сторонние сервисы.
+    const allow = url === '' || url === 'about:blank' || portal.isTrustedUrl(url) || portal.isLoginUrl(wc.getURL());
+    if (!allow) { openInBrowser(url); return { action: 'deny' }; }
+    return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, menuBarVisible: false } };
+  });
+
+  // Всплывающее окно, открытое со страницы входа, оставляем в приложении целиком.
+  let keepInApp = false;
+  const guard = (event, url, isInPlace, isMainFrame) => {
+    if (isMainFrame === false) return;
+    if (/^mailto:/i.test(url)) { event.preventDefault(); openMailto(url); return; }
+    if (!/^https?:/i.test(url) || portal.isTrustedUrl(url) || keepInApp) return;
+    // В главном окне уводим наружу только переходы из самой почты.
+    if (!isPopup && !portal.isMailUrl(wc.getURL())) return;
+    event.preventDefault();
+    openInBrowser(url);
+    if (isPopup) {
+      const win = BrowserWindow.fromWebContents(wc);
+      // Окно, которое успело лишь перенаправить наружу, закрываем.
+      if (win && !portal.isMailUrl(wc.getURL())) win.close();
+    }
+  };
+  wc.on('will-navigate', guard);
+  wc.on('will-redirect', guard);
+
+  wc.on('did-create-window', (win, details) => {
+    win.setMenuBarVisibility(false);
+    handleLinks(win.webContents, true);
+    if (portal.isLoginUrl(wc.getURL())) win.webContents.emit('mailapp-keep-in-app');
+  });
+  wc.on('mailapp-keep-in-app', () => { keepInApp = true; });
 }
 
 // --- Auto-login injection ---
@@ -367,26 +464,18 @@ const UNREAD_POLLER = `
     if (window.__mailapp_poller__) return;
     window.__mailapp_poller__ = true;
 
+    // Только по заголовку вида "(5) Входящие". На остальных страницах портала
+    // (письмо, календарь) числа нет — это не значит, что непрочитанных 0.
     function getCount() {
-      // mail.ru shows unread count in page title like "(5) Входящие" or in a badge element
-      const titleMatch = document.title.match(/\\((\\d+)\\)/);
-      if (titleMatch) return parseInt(titleMatch[1], 10);
-
-      // Try badge/counter elements used by mail.ru
-      const badge = document.querySelector(
-        '[class*="unread"],[class*="counter"],[class*="badge"],[class*="Count"]'
-      );
-      if (badge) {
-        const n = parseInt(badge.textContent.trim(), 10);
-        if (!isNaN(n)) return n;
-      }
-      return 0;
+      const m = document.title.match(/\\((\\d+)\\)/);
+      if (m) return parseInt(m[1], 10);
+      return /^Входящие/.test(document.title) ? 0 : null;
     }
 
     let last = -1;
     setInterval(() => {
       const count = getCount();
-      if (count !== last) {
+      if (count !== null && count !== last) {
         last = count;
         window.__mailapp_ipc__.setUnread(count);
       }
@@ -433,6 +522,15 @@ function createMainWindow() {
 
   if (winMax) mainWindow.maximize();
 
+  // Крестик сворачивает в трей; выход — через меню значка.
+  mainWindow.on('close', (event) => {
+    if (isQuitting) return;
+    event.preventDefault();
+    mainWindow.hide();
+  });
+  mainWindow.on('session-end', () => { isQuitting = true; });
+  mainWindow.on('show', () => { if (lastUnread) setUnreadBadge(lastUnread); });
+
   // Save window bounds on resize/move
   function saveWindowBounds() {
     if (mainWindow.isMaximized()) {
@@ -448,7 +546,8 @@ function createMainWindow() {
   mainWindow.on('unmaximize', saveWindowBounds);
   mainWindow.on('restore', () => mainWindow.webContents.invalidate());
 
-  mainWindow.loadURL('https://e.mail.ru');
+  mainWindow.loadURL(pendingMailto ? portal.composeUrl(pendingMailto) : portal.START_URL);
+  pendingMailto = null;
   mainWindow.setMenuBarVisibility(false);
 
   // Task 1: cancel "download" files with no extension (technical redirects, not real attachments)
@@ -460,10 +559,10 @@ function createMainWindow() {
     // Auth/login redirect responses sometimes arrive as a "download" (octet-stream),
     // producing a bogus save dialog titled e.g. "https://o2.mail.ru/login".
     // Never treat auth endpoints as downloads — cancel and restart the mail load.
-    if (/o2\.mail\.ru|auth\.mail\.ru|id\.vk\.|account\.mail\.ru/i.test(dlUrl)) {
+    if (portal.isAuthDownload(dlUrl)) {
       event.preventDefault();
       setTimeout(() => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL('https://e.mail.ru');
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(portal.START_URL);
       }, 300);
       return;
     }
@@ -474,7 +573,7 @@ function createMainWindow() {
     item.on('done', (e, state) => {
       if (state !== 'completed') return;
       const filePath = item.getSavePath();
-      const { dialog } = require('electron');
+      downloadedFiles.add(filePath);
       const safeFilePath = JSON.stringify(filePath);
       const safeName     = JSON.stringify(name);
       mainWindow.webContents.executeJavaScript(`
@@ -508,14 +607,12 @@ function createMainWindow() {
 
   // Grant notification + push permissions (needed for service worker push)
   const ses = mainWindow.webContents.session;
-  ses.setPermissionRequestHandler((wc, permission, callback) => {
-    callback(true);
+  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    callback(portal.isTrustedUrl(details.requestingUrl || wc.getURL()));
   });
-  ses.setPermissionCheckHandler((wc, permission) => {
-    return true;
+  ses.setPermissionCheckHandler((wc, permission, requestingOrigin) => {
+    return portal.isTrustedUrl(requestingOrigin || (wc ? wc.getURL() : ''));
   });
-
-
 
   // Intercept logout at the network level — fires before any navigation
   // Cooldown prevents repeated triggers during post-auth redirect chains
@@ -523,7 +620,7 @@ function createMainWindow() {
   const LOGOUT_COOLDOWN_MS = 10000;
 
   ses.webRequest.onBeforeRequest(
-    { urls: ['*://account.mail.ru/user/logout*', '*://account.mail.ru/logout*', '*://auth.mail.ru/cgi-bin/logout*', '*://id.vk.ru/logout*'] },
+    { urls: portal.LOGOUT_URL_PATTERNS },
     (details, callback) => {
       const now = Date.now();
       // Only handle main frame navigation, ignore sub-resources and redirect chains
@@ -532,10 +629,11 @@ function createMainWindow() {
         return;
       }
       lastLogoutTime = now;
+      lastUnread = null;
       writeSettings({ ...readSettings(), manualLogout: true });
       callback({});
       setTimeout(() => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL('https://e.mail.ru');
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(portal.START_URL);
       }, 500);
     }
   );
@@ -545,7 +643,7 @@ function createMainWindow() {
   // Inject all overlays on dom-ready, then reveal the page
   mainWindow.webContents.on('dom-ready', () => {
     const currentUrl = mainWindow.webContents.getURL();
-    const isLoginPage = /id\.vk\.ru\/auth|account\.mail\.ru\/login/i.test(currentUrl);
+    const isLoginPage = portal.isLoginUrl(currentUrl);
 
     const scripts = [];
 
@@ -626,7 +724,7 @@ function createMainWindow() {
   // Pattern: widget initializes → navigates to /agenda/... → redirects back to /inbox → cycle
   function shouldBlockCalendarNav(url) {
     // Block agenda navigations (calendar widget trying to open its view)
-    if (/e\.mail\.ru\/agenda\//.test(url)) return true;
+    if (portal.isMailUrl(url) && /\/agenda\//.test(url)) return true;
     return false;
   }
 
@@ -637,7 +735,7 @@ function createMainWindow() {
     // /inbox?authid=... → /inbox?octavius-snr=1&... (same path, new query) and
     // must be allowed, otherwise the page hangs with title "sota/next redirect".
     const stripHash = u => u.split('#')[0];
-    if (stripHash(currentUrl) === stripHash(url) && url.includes('e.mail.ru')) {
+    if (stripHash(currentUrl) === stripHash(url) && portal.isMailUrl(url)) {
       event.preventDefault();
       return;
     }
@@ -663,28 +761,13 @@ function createMainWindow() {
   let authRecoverCount = 0;
   const AUTH_RECOVER_MAX = 4;
   const LIMBO_TIMEOUT_MS = 10000;
-  // "Limbo" = anything that is neither the real mail page nor the login UI we
-  // show an overlay on. The auth chain passes through several limbo redirect
-  // pages (e.g. title "sota/next redirect"); each should transition within a
-  // second or two. If we sit in limbo with no progress for LIMBO_TIMEOUT_MS,
-  // the chain has hung — recover by hard-reloading (like reopening the app).
+  // "Limbo" = known intermediate auth page (see portal.js). If we sit there with
+  // no progress for LIMBO_TIMEOUT_MS, the chain has hung — recover by
+  // hard-reloading. Unknown addresses are left alone, so a portal move can't
+  // cause a reload loop.
   function isLimbo() {
     if (!mainWindow || mainWindow.isDestroyed()) return false;
-    const url = mainWindow.webContents.getURL() || '';
-    if (url.startsWith('about:blank')) return false; // mid-recovery
-    // The login UI (where we show an overlay / autologin) is not a hang.
-    if (/id\.vk\.ru\/auth|account\.mail\.ru\/login/i.test(url)) return false;
-    // The mail app itself is e.mail.ru. Normally not a hang — BUT the post-auth
-    // redirect placeholder ("sota/next redirect" / "Перенаправление") lives on
-    // e.mail.ru and can get stuck. Treat it as limbo only while showing that
-    // placeholder title; the real inbox has a different title, so no loop.
-    if (/^https?:\/\/(e|win|my)\.mail\.ru/i.test(url)) {
-      const title = mainWindow.webContents.getTitle() || '';
-      return /sota|redirect|перенаправл/i.test(title);
-    }
-    // Anything else is a transient auth-redirect host (o2.mail.ru,
-    // account.mail.ru sota pages, auth.mail.ru, id.vk.ru intermediate, ...).
-    return true;
+    return portal.isStuckCandidate(mainWindow.webContents.getURL() || '', mainWindow.webContents.getTitle() || '');
   }
   function recoverFromStuck() {
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -692,7 +775,7 @@ function createMainWindow() {
     // Hard reset like reopening the app: blank the renderer first, then reload.
     mainWindow.loadURL('about:blank');
     setTimeout(() => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL('https://e.mail.ru');
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(portal.START_URL);
     }, 400);
   }
   // Refresh the limbo watchdog: cleared + re-armed on every progress event, so
@@ -724,7 +807,7 @@ function createMainWindow() {
     if (code === -3) return; // ERR_ABORTED — deliberate navigation cancel, ignore
     if (failRetryCount < 3) {
       failRetryCount++;
-      setTimeout(() => mainWindow.loadURL('https://e.mail.ru'), 2000 * failRetryCount);
+      setTimeout(() => mainWindow.loadURL(portal.START_URL), 2000 * failRetryCount);
     } else {
       // Show offline placeholder after 3 failed retries
       mainWindow.webContents.executeJavaScript(`
@@ -737,7 +820,7 @@ function createMainWindow() {
           const b = document.createElement('button');
           b.textContent = 'Повторить';
           b.style.cssText = 'padding:10px 24px;border:none;border-radius:10px;background:#5c6bc0;color:#fff;font-size:13px;font-weight:600;cursor:pointer';
-          b.onclick = () => location.replace('https://e.mail.ru');
+          b.onclick = () => location.replace('${portal.START_URL}');
           document.body.appendChild(t);
           document.body.appendChild(b);
         })();
@@ -750,8 +833,8 @@ function createMainWindow() {
     navLog('FINISH-LOAD', `url=${mainWindow.webContents.getURL()} title=${mainWindow.webContents.getTitle()}`);
     checkAuthStuck();
     const currentUrl = mainWindow.webContents.getURL();
-    const isLoginPage = /id\.vk\.ru\/auth|account\.mail\.ru\/login/i.test(currentUrl);
-    const isMailPage  = /e\.mail\.ru/i.test(currentUrl) && !isLoginPage;
+    const isLoginPage = portal.isLoginUrl(currentUrl);
+    const isMailPage  = portal.isMailUrl(currentUrl);
 
     if (isLoginPage) {
       const settings = readSettings();
@@ -781,13 +864,7 @@ function createMainWindow() {
     } catch (e) {}
   });
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, menuBarVisible: false } };
-  });
-
-  mainWindow.webContents.on('did-create-window', (win) => {
-    win.setMenuBarVisibility(false);
-  });
+  handleLinks(mainWindow.webContents, false);
 
   // Custom styled context menu (Copy / Paste / etc.)
   mainWindow.webContents.on('context-menu', (e, params) => {
@@ -878,7 +955,7 @@ function createMainWindow() {
 
   mainWindow.webContents.on('did-navigate-in-page', () => {
     const currentUrl = mainWindow.webContents.getURL();
-    if (/e\.mail\.ru/i.test(currentUrl)) {
+    if (portal.isMailUrl(currentUrl)) {
       mainWindow.webContents.executeJavaScript(UNREAD_POLLER);
     }
   });
@@ -969,16 +1046,16 @@ ipcMain.handle('settings:relogin', async () => {
   // Clear cookies for all mail.ru / vk.ru domains so session is dropped
   const ses = mainWindow.webContents.session;
   const cookies = await ses.cookies.get({});
-  const mailDomains = /mail\.ru|vk\.ru|mycdn\.me|mcs\.mail\.ru/i;
+  lastUnread = null;
   await Promise.all(
     cookies
-      .filter(c => mailDomains.test(c.domain))
+      .filter(c => portal.COOKIE_DOMAINS.test(c.domain))
       .map(c => {
         const url = `https://${c.domain.replace(/^\./, '')}${c.path}`;
         return ses.cookies.remove(url, c.name);
       })
   );
-  mainWindow.loadURL('https://e.mail.ru');
+  mainWindow.loadURL(portal.START_URL);
 });
 
 ipcMain.handle('settings:checkUpdate', async () => {
@@ -1003,7 +1080,7 @@ ipcMain.handle('settings:deleteProfile', (_, { drive, login }) => {
   }
 });
 
-ipcMain.handle('settings:openExternal', (_, url) => { shell.openExternal(url); });
+ipcMain.handle('settings:openExternal', (_, url) => { openInBrowser(String(url)); });
 
 // ── Diagnostics ──
 ipcMain.handle('settings:getDiagnostics', () => {
@@ -1038,7 +1115,12 @@ ipcMain.on('main:openSettingsProfiles', () => { openSettings('profiles'); });
 // Unread badge from renderer
 ipcMain.on('main:setUnread',    (_, count) => { setUnreadBadge(count); });
 ipcMain.on('main:manualLogout', ()         => { writeSettings({ ...readSettings(), manualLogout: true }); });
-ipcMain.on('main:openFile',     (_, filePath) => { shell.openPath(filePath); });
+ipcMain.on('main:openFile',     (event, filePath) => {
+  // Только файлы, скачанные самим приложением, и только по запросу портала.
+  if (!portal.isTrustedUrl(event.senderFrame?.url || '') || !downloadedFiles.has(filePath)) return;
+  if (RISKY_EXT.test(filePath.replace(/[. ]+$/, ''))) shell.showItemInFolder(filePath);
+  else shell.openPath(filePath);
+});
 
 
 // --- Auto-updater ---
@@ -1143,8 +1225,28 @@ ipcMain.handle('settings:downloadAndInstall', () => {
 
 // --- App lifecycle ---
 
+// Одна копия на пользователя: повторный запуск показывает уже открытое окно.
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) app.quit();
+
+app.on('second-instance', (event, argv) => {
+  const mailto = findMailto(argv);
+  if (!app.isReady()) { pendingMailto = mailto; return; }
+  if (mailto) openMailto(mailto); else showMainWindow();
+});
+app.on('open-url', (event, url) => {           // macOS
+  event.preventDefault();
+  if (app.isReady()) openMailto(url); else pendingMailto = url;
+});
+app.on('before-quit', () => { isQuitting = true; });
+
 app.whenReady().then(() => {
+  if (!gotLock) return;
+  app.setAppUserModelId('com.bolgov0zero.mailapp');   // нужно для уведомлений Windows
+  if (app.isPackaged) app.setAsDefaultProtocolClient('mailto');
+  pendingMailto = pendingMailto || findMailto(process.argv);
   createMainWindow();
+  createTray();
   serverLink.init({
     readSettings,
     writeSettings,
@@ -1153,10 +1255,7 @@ app.whenReady().then(() => {
     onUpdateCommand: handleUpdateCommand,
   });
   serverLink.start();
-  if (app.isPackaged) autoUpdater.checkForUpdates().catch(() => {});
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
-  });
+  app.on('activate', showMainWindow);
 });
 
 app.on('window-all-closed', () => {

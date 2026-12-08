@@ -42,6 +42,17 @@
   CreateDirectory "C:\ProgramData\MailApp"
   nsExec::Exec 'icacls "C:\ProgramData\MailApp" /grant "*S-1-5-32-545:(OI)(CI)M" /grant "*S-1-5-11:(OI)(CI)M" /T'
 
+  ; Register MailApp as a mailto handler (selectable in Windows default apps).
+  WriteRegStr HKLM "Software\Classes\MailApp.mailto" "" "MailApp mailto"
+  WriteRegStr HKLM "Software\Classes\MailApp.mailto" "URL Protocol" ""
+  WriteRegStr HKLM "Software\Classes\MailApp.mailto\DefaultIcon" "" "$INSTDIR\MailApp.exe,0"
+  WriteRegStr HKLM "Software\Classes\MailApp.mailto\shell\open\command" "" '"$INSTDIR\MailApp.exe" "%1"'
+  WriteRegStr HKLM "Software\Clients\Mail\MailApp" "" "MailApp"
+  WriteRegStr HKLM "Software\Clients\Mail\MailApp\Capabilities" "ApplicationName" "MailApp"
+  WriteRegStr HKLM "Software\Clients\Mail\MailApp\Capabilities" "ApplicationDescription" "Mail.ru desktop client"
+  WriteRegStr HKLM "Software\Clients\Mail\MailApp\Capabilities\URLAssociations" "mailto" "MailApp.mailto"
+  WriteRegStr HKLM "Software\RegisteredApplications" "MailApp" "Software\Clients\Mail\MailApp\Capabilities"
+
   nsExec::Exec 'schtasks /delete /tn "MailAppUpdater" /f'   ; remove legacy scheduled task
   IfSilent mailapp_ci_silent
     ; ── Interactive (manual) install: (re)install the whole service ──
@@ -74,5 +85,8 @@
     nsExec::Exec 'schtasks /delete /tn "MailAppApply" /f'
     nsExec::Exec 'schtasks /delete /tn "MailAppLaunch" /f'
     RMDir /r "${SVC_DIR}"
+    DeleteRegKey HKLM "Software\Classes\MailApp.mailto"
+    DeleteRegKey HKLM "Software\Clients\Mail\MailApp"
+    DeleteRegValue HKLM "Software\RegisteredApplications" "MailApp"
   mailapp_cu_end:
 !macroend
