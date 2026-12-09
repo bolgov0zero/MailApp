@@ -358,6 +358,12 @@ function handleLinks(wc, isPopup) {
 
   wc.on('did-create-window', (win) => {
     win.setMenuBarVisibility(false);
+    // Диагностика окон предпросмотра и прочих всплывающих окон.
+    const pw = win.webContents;
+    pw.on('did-navigate', (e, u) => navLog('POPUP-NAV', u.split('#')[0].slice(0, 300)));
+    pw.on('did-fail-load', (e, code, desc, u, isMain) => navLog('POPUP-FAIL', `mainFrame=${isMain} code=${code} desc=${desc} url=${String(u).split('?')[0]}`));
+    pw.on('did-finish-load', () => navLog('POPUP-LOADED', pw.getURL().split('?')[0]));
+    pw.on('console-message', (e, level, msg, line, src) => { if (level >= 2) navLog('POPUP-CONSOLE', `${String(msg).slice(0, 200)} @ ${String(src).split('?')[0]}:${line}`); });
     handleLinks(win.webContents, true);
   });
 }
@@ -655,6 +661,21 @@ function createMainWindow() {
   });
   ses.setPermissionCheckHandler((wc, permission, requestingOrigin) => {
     return portal.isTrustedUrl(requestingOrigin || (wc ? wc.getURL() : ''));
+  });
+
+  // token-bridge.mail.ru отдаёт заголовки, запрещающие встраивание (ERR_BLOCKED_BY_RESPONSE).
+  // Снимаем их только для этого хоста, остальные сайты не трогаем.
+  ses.webRequest.onHeadersReceived({ urls: ['https://token-bridge.mail.ru/*'] }, (details, callback) => {
+    const headers = { ...details.responseHeaders };
+    for (const key of Object.keys(headers)) {
+      const k = key.toLowerCase();
+      if (k === 'x-frame-options' || k === 'cross-origin-resource-policy' || k === 'cross-origin-embedder-policy') {
+        delete headers[key];
+      } else if (k === 'content-security-policy') {
+        headers[key] = headers[key].map(v => v.replace(/frame-ancestors[^;]*;?/gi, ''));
+      }
+    }
+    callback({ responseHeaders: headers });
   });
 
   // Intercept logout at the network level — fires before any navigation
