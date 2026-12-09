@@ -339,41 +339,27 @@ function openInBrowser(url) {
   if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
 }
 
-// Ссылки из писем — в браузер по умолчанию, страницы портала — в приложении.
+// Все http(s)-ссылки открываются внутри приложения; mailto — в окно написания письма.
 function handleLinks(wc, isPopup) {
   wc.setWindowOpenHandler(({ url }) => {
+    navLog('OPEN-WINDOW', url.split('#')[0].slice(0, 300));
     if (/^mailto:/i.test(url)) { openMailto(url); return { action: 'deny' }; }
-    // Со страницы входа разрешаем всё: там вход через сторонние сервисы.
-    const allow = url === '' || url === 'about:blank' || portal.isTrustedUrl(url) || portal.isPreviewUrl(url) || portal.isLoginUrl(wc.getURL());
-    if (!allow) { openInBrowser(url); return { action: 'deny' }; }
-    return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, menuBarVisible: false } };
+    if (url === '' || url === 'about:blank' || /^https?:/i.test(url)) {
+      return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, menuBarVisible: false } };
+    }
+    return { action: 'deny' };
   });
 
-  // Всплывающее окно, открытое со страницы входа, оставляем в приложении целиком.
-  let keepInApp = false;
-  const guard = (event, url, isInPlace, isMainFrame) => {
-    if (isMainFrame === false) return;
-    if (/^mailto:/i.test(url)) { event.preventDefault(); openMailto(url); return; }
-    if (!/^https?:/i.test(url) || portal.isTrustedUrl(url) || portal.isPreviewUrl(url) || keepInApp) return;
-    // В главном окне уводим наружу только переходы из самой почты.
-    if (!isPopup && !portal.isMailUrl(wc.getURL())) return;
-    event.preventDefault();
-    openInBrowser(url);
-    if (isPopup) {
-      const win = BrowserWindow.fromWebContents(wc);
-      // Окно, которое успело лишь перенаправить наружу, закрываем.
-      if (win && !portal.isMailUrl(wc.getURL())) win.close();
-    }
+  const guard = (event, url) => {
+    if (/^mailto:/i.test(url)) { event.preventDefault(); openMailto(url); }
   };
   wc.on('will-navigate', guard);
   wc.on('will-redirect', guard);
 
-  wc.on('did-create-window', (win, details) => {
+  wc.on('did-create-window', (win) => {
     win.setMenuBarVisibility(false);
     handleLinks(win.webContents, true);
-    if (portal.isLoginUrl(wc.getURL())) win.webContents.emit('mailapp-keep-in-app');
   });
-  wc.on('mailapp-keep-in-app', () => { keepInApp = true; });
 }
 
 // --- Auto-login injection ---
@@ -663,7 +649,9 @@ function createMainWindow() {
   // Grant notification + push permissions (needed for service worker push)
   const ses = mainWindow.webContents.session;
   ses.setPermissionRequestHandler((wc, permission, callback, details) => {
-    callback(portal.isTrustedUrl(details.requestingUrl || wc.getURL()));
+    const ok = portal.isTrustedUrl(details.requestingUrl || wc.getURL());
+    if (!ok) navLog('PERM-DENY', `${permission} ${(details.requestingUrl || '').split('?')[0]}`);
+    callback(ok);
   });
   ses.setPermissionCheckHandler((wc, permission, requestingOrigin) => {
     return portal.isTrustedUrl(requestingOrigin || (wc ? wc.getURL() : ''));

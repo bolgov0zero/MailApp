@@ -11,9 +11,6 @@ const MAIL_HOSTS = ['e.mail.ru', 'win.mail.ru', 'my.mail.ru', 'app.workspace.vk.
 // и получают разрешения (уведомления, камера, микрофон и т.п.).
 const TRUSTED_DOMAINS = ['mail.ru', 'vk.ru', 'vk.com'];
 
-// Хосты предпросмотра вложений: открываются в приложении, но без разрешений портала.
-const PREVIEW_HOSTS = ['android.clients.google.com'];
-
 // Страницы входа, на которых работает автовход.
 const LOGIN_PAGES = [
   { host: 'id.vk.ru', path: '/auth' },
@@ -45,11 +42,6 @@ function isTrustedUrl(url) {
   const u = parse(url);
   return !!u && u.protocol === 'https:' &&
     TRUSTED_DOMAINS.some(d => u.hostname === d || u.hostname.endsWith('.' + d));
-}
-
-function isPreviewUrl(url) {
-  const u = parse(url);
-  return !!u && u.protocol === 'https:' && PREVIEW_HOSTS.includes(u.hostname);
 }
 
 function isMailUrl(url) {
@@ -87,5 +79,5 @@ function composeUrl(mailto) {
 
 module.exports = {
   START_URL, LOGOUT_URL_PATTERNS, COOKIE_DOMAINS,
-  isTrustedUrl, isPreviewUrl, isMailUrl, isLoginUrl, isStuckCandidate, isAuthDownload, isPageDownload, composeUrl,
+  isTrustedUrl, isMailUrl, isLoginUrl, isStuckCandidate, isAuthDownload, isPageDownload, composeUrl,
 };
