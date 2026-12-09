@@ -19,14 +19,27 @@ const NAV_LOG_PATH = path.join(LOG_DIR, 'nav.log');
 // Diagnostics logging is opt-in via settings (default enabled). Cached so
 // navLog stays cheap; updated when the toggle changes.
 let loggingEnabled = (() => { try { return readSettings().diagnostics !== false; } catch (e) { return true; } })();
+// Если основную папку (ProgramData) писать нельзя, пишем в запасную папку
+// пользователя, чтобы лог не оставался молча пустым.
+let activeLogPath = NAV_LOG_PATH;
+let logWriteError = null;
+function appendLogLine(file, line) {
+  const dir = path.dirname(file);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  fs.appendFileSync(file, line);
+}
 function navLog(event, extra) {
   if (!loggingEnabled) return;
+  const line = `${new Date().toISOString()} [${event}] ${extra || ''}\n`;
   try {
-    const dir = path.dirname(NAV_LOG_PATH);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const line = `${new Date().toISOString()} [${event}] ${extra || ''}\n`;
-    fs.appendFileSync(NAV_LOG_PATH, line);
-  } catch (e) {}
+    appendLogLine(activeLogPath, line);
+  } catch (e) {
+    logWriteError = e.message;
+    try {
+      activeLogPath = path.join(os.homedir(), '.mailapp', 'nav.log');
+      appendLogLine(activeLogPath, `${new Date().toISOString()} [LOG-FALLBACK] ${NAV_LOG_PATH}: ${e.message}\n` + line);
+    } catch (e2) {}
+  }
 }
 
 const autoLauncher = new AutoLaunch({ name: 'MailApp' });
@@ -331,7 +344,7 @@ function handleLinks(wc, isPopup) {
   wc.setWindowOpenHandler(({ url }) => {
     if (/^mailto:/i.test(url)) { openMailto(url); return { action: 'deny' }; }
     // Со страницы входа разрешаем всё: там вход через сторонние сервисы.
-    const allow = url === '' || url === 'about:blank' || portal.isTrustedUrl(url) || portal.isLoginUrl(wc.getURL());
+    const allow = url === '' || url === 'about:blank' || portal.isTrustedUrl(url) || portal.isPreviewUrl(url) || portal.isLoginUrl(wc.getURL());
     if (!allow) { openInBrowser(url); return { action: 'deny' }; }
     return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, menuBarVisible: false } };
   });
@@ -341,7 +354,7 @@ function handleLinks(wc, isPopup) {
   const guard = (event, url, isInPlace, isMainFrame) => {
     if (isMainFrame === false) return;
     if (/^mailto:/i.test(url)) { event.preventDefault(); openMailto(url); return; }
-    if (!/^https?:/i.test(url) || portal.isTrustedUrl(url) || keepInApp) return;
+    if (!/^https?:/i.test(url) || portal.isTrustedUrl(url) || portal.isPreviewUrl(url) || keepInApp) return;
     // В главном окне уводим наружу только переходы из самой почты.
     if (!isPopup && !portal.isMailUrl(wc.getURL())) return;
     event.preventDefault();
@@ -531,6 +544,7 @@ function createMainWindow() {
   const winY      = saved.y          ?? undefined;
   const winMax    = saved.maximized  || false;
 
+  navLog('START', `v${app.getVersion()} log=${activeLogPath}`);
   mainWindow = new BrowserWindow({
     width: winWidth,
     height: winHeight,
@@ -671,6 +685,7 @@ function createMainWindow() {
       }
       lastLogoutTime = now;
       lastUnread = null;
+      navLog('LOGOUT', details.url.split('?')[0]);
       writeSettings({ ...readSettings(), manualLogout: true });
       callback({});
       setTimeout(() => {
@@ -1142,8 +1157,8 @@ ipcMain.handle('settings:openLogsFolder', () => {
   try {
     if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
     // Reveal the nav.log file if it exists, otherwise open the folder.
-    if (fs.existsSync(NAV_LOG_PATH)) shell.showItemInFolder(NAV_LOG_PATH);
-    else shell.openPath(LOG_DIR);
+    if (fs.existsSync(activeLogPath)) shell.showItemInFolder(activeLogPath);
+    else shell.openPath(path.dirname(activeLogPath));
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e.message };
